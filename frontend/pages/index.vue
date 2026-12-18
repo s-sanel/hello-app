@@ -1,16 +1,12 @@
 <template>
-  <main>
+  <main class="hello">
     <h1>Hello World</h1>
   </main>
 </template>
 
-<style>
-body {
-  margin: 0;
-  font-family: system-ui, sans-serif;
-}
-main {
-  min-height: 100vh;
+<style scoped>
+.hello {
+  min-height: calc(100vh - 57px);
   display: grid;
   place-items: center;
 }
