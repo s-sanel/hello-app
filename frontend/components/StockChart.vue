@@ -66,34 +66,88 @@ const data = computed(() => {
 // Stored in data coordinates (point index + price) so lines follow the chart
 // when it is resized.
 interface TrendLine {
+  id: string
   i1: number
   p1: number
   i2: number
   p2: number
+  name: string
+  extend: boolean
 }
 interface Anchor {
   i: number
   p: number
 }
+type Part = 'p1' | 'p2' | 'body'
+interface Geo {
+  x1: number
+  y1: number
+  x2: number
+  y2: number
+  // drawn segment (the same as above unless the line is extended)
+  ax1: number
+  ay1: number
+  ax2: number
+  ay2: number
+}
+interface Drag {
+  id: string
+  part: Part
+  startX: number
+  startY: number
+  orig: TrendLine
+}
 
 const STORAGE_KEY = 'hello-app:trendlines:v1'
 const LINE_COLOR = '#3b82f6'
+const HANDLE_HIT = 11 // px
+const LINE_HIT = 7 // px
 
 const drawMode = ref(false)
-const extend = ref(false)
 const pending = ref<Anchor | null>(null) // first click, waiting for the second
 const hover = ref<Anchor | null>(null)
+const selectedId = ref<string | null>(null)
+const overLine = ref(false)
+const dragging = ref(false)
 const store = reactive<Record<string, TrendLine[]>>({})
-const wrap = ref<HTMLElement | null>(null)
 const chartRef = ref<{ chart?: ChartJS } | null>(null)
+
+let drag: Drag | null = null
+let suppressClick = false
 
 const key = computed(() => `${props.symbol}:${props.range}`)
 const lines = computed(() => store[key.value] ?? [])
+const selected = computed(() => lines.value.find((l) => l.id === selectedId.value) ?? null)
+
+function newId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2) + Date.now().toString(36)
+}
+
+// Older saved lines have no id / name / extend: fill those in.
+function normalize(raw: unknown): Record<string, TrendLine[]> {
+  const out: Record<string, TrendLine[]> = {}
+  if (!raw || typeof raw !== 'object') return out
+  for (const [k, arr] of Object.entries(raw as Record<string, unknown>)) {
+    if (!Array.isArray(arr)) continue
+    out[k] = arr
+      .filter((l) => l && [l.i1, l.p1, l.i2, l.p2].every((v) => Number.isFinite(v)))
+      .map((l) => ({
+        id: typeof l.id === 'string' ? l.id : newId(),
+        i1: l.i1,
+        p1: l.p1,
+        i2: l.i2,
+        p2: l.p2,
+        name: typeof l.name === 'string' ? l.name : '',
+        extend: l.extend === true,
+      }))
+  }
+  return out
+}
 
 onMounted(() => {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    if (raw) Object.assign(store, JSON.parse(raw))
+    if (raw) Object.assign(store, normalize(JSON.parse(raw)))
   } catch {
     // storage unavailable or corrupt: start empty
   }
@@ -113,10 +167,18 @@ watch(
   { deep: true },
 )
 
+function isEditable(t: EventTarget | null): boolean {
+  return t instanceof HTMLElement && (t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName))
+}
+
 function onKey(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     if (pending.value) cancelPending()
-    else drawMode.value = false
+    else if (drawMode.value) drawMode.value = false
+    else selectedId.value = null
+  } else if ((e.key === 'Delete' || e.key === 'Backspace') && selected.value && !isEditable(e.target)) {
+    e.preventDefault()
+    deleteSelected()
   }
 }
 
@@ -130,26 +192,98 @@ function toggleDraw() {
   cancelPending()
 }
 
+function removeLine(id: string) {
+  const arr = store[key.value]
+  const idx = arr?.findIndex((l) => l.id === id) ?? -1
+  if (idx >= 0) arr.splice(idx, 1)
+  if (selectedId.value === id) selectedId.value = null
+}
+
 function undo() {
   const arr = store[key.value]
-  if (arr?.length) arr.pop()
+  if (arr?.length) removeLine(arr[arr.length - 1].id)
+}
+
+function deleteSelected() {
+  if (selected.value) removeLine(selected.value.id)
 }
 
 function clearAll() {
   store[key.value] = []
+  selectedId.value = null
   cancelPending()
 }
 
-// Reset an unfinished line whenever the chart changes underneath it.
-watch(key, cancelPending)
+// Reset transient state whenever the chart changes underneath it.
+watch(key, () => {
+  cancelPending()
+  selectedId.value = null
+  drag = null
+  dragging.value = false
+})
 
-function anchorFromEvent(e: PointerEvent | MouseEvent): Anchor | null {
+// ---- geometry and hit testing -------------------------------------------
+
+function geo(chart: ChartJS, l: TrendLine): Geo | null {
+  const n = props.points.length
+  if (l.i1 >= n || l.i2 >= n) return null // stale line from older, longer data
+  const { chartArea, scales } = chart
+  const x1 = scales.x.getPixelForValue(l.i1)
+  const y1 = scales.y.getPixelForValue(l.p1)
+  const x2 = scales.x.getPixelForValue(l.i2)
+  const y2 = scales.y.getPixelForValue(l.p2)
+  const g: Geo = { x1, y1, x2, y2, ax1: x1, ay1: y1, ax2: x2, ay2: y2 }
+  if (l.extend) {
+    if (x1 === x2) {
+      g.ay1 = chartArea.top
+      g.ay2 = chartArea.bottom
+    } else {
+      const m = (y2 - y1) / (x2 - x1)
+      g.ax1 = chartArea.left
+      g.ay1 = y1 + m * (chartArea.left - x1)
+      g.ax2 = chartArea.right
+      g.ay2 = y1 + m * (chartArea.right - x1)
+    }
+  }
+  return g
+}
+
+function distToSegment(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
+  const dx = x2 - x1
+  const dy = y2 - y1
+  const len2 = dx * dx + dy * dy
+  const t = len2 === 0 ? 0 : Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / len2))
+  return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+}
+
+function local(e: MouseEvent | PointerEvent): { x: number; y: number } | null {
+  const canvas = chartRef.value?.chart?.canvas
+  if (!canvas) return null
+  const r = canvas.getBoundingClientRect()
+  return { x: e.clientX - r.left, y: e.clientY - r.top }
+}
+
+function hitTest(x: number, y: number): { line: TrendLine; part: Part } | null {
   const chart = chartRef.value?.chart
-  const canvas = chart?.canvas
-  if (!chart || !canvas || !props.points.length) return null
-  const rect = canvas.getBoundingClientRect()
-  const px = e.clientX - rect.left
-  const py = e.clientY - rect.top
+  if (!chart) return null
+  const list = lines.value
+  // end handles win over line bodies; later lines are drawn on top
+  for (let k = list.length - 1; k >= 0; k--) {
+    const g = geo(chart, list[k])
+    if (!g) continue
+    if (Math.hypot(x - g.x1, y - g.y1) <= HANDLE_HIT) return { line: list[k], part: 'p1' }
+    if (Math.hypot(x - g.x2, y - g.y2) <= HANDLE_HIT) return { line: list[k], part: 'p2' }
+  }
+  for (let k = list.length - 1; k >= 0; k--) {
+    const g = geo(chart, list[k])
+    if (g && distToSegment(x, y, g.ax1, g.ay1, g.ax2, g.ay2) <= LINE_HIT) return { line: list[k], part: 'body' }
+  }
+  return null
+}
+
+function anchorAt(px: number, py: number): Anchor | null {
+  const chart = chartRef.value?.chart
+  if (!chart || !props.points.length) return null
   const { chartArea, scales } = chart
   if (
     px < chartArea.left - 8 ||
@@ -166,9 +300,89 @@ function anchorFromEvent(e: PointerEvent | MouseEvent): Anchor | null {
   return Number.isFinite(i) && Number.isFinite(p) ? { i, p } : null
 }
 
+// ---- pointer interaction -------------------------------------------------
+
+function onPointerDown(e: PointerEvent) {
+  if (e.button !== 0 || pending.value) return // second click of a new line is handled by click
+  const pos = local(e)
+  if (!pos) return
+  const hit = hitTest(pos.x, pos.y)
+  if (!hit) {
+    selectedId.value = null
+    return
+  }
+  selectedId.value = hit.line.id
+  drag = { id: hit.line.id, part: hit.part, startX: pos.x, startY: pos.y, orig: { ...hit.line } }
+  dragging.value = true
+  suppressClick = true
+  try {
+    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+  } catch {
+    // capture is a nicety, dragging still works inside the chart
+  }
+  e.preventDefault()
+}
+
+function onPointerMove(e: PointerEvent) {
+  const pos = local(e)
+  if (!pos) return
+  const chart = chartRef.value?.chart
+  if (drag && chart) {
+    const line = lines.value.find((l) => l.id === drag!.id)
+    if (!line) return
+    const o = drag.orig
+    if (drag.part === 'body') {
+      const n = props.points.length
+      const { scales } = chart
+      const step = n > 1 ? (scales.x.getPixelForValue(n - 1) - scales.x.getPixelForValue(0)) / (n - 1) : 1
+      let di = Math.round((pos.x - drag.startX) / step)
+      di = Math.max(-Math.min(o.i1, o.i2), Math.min(n - 1 - Math.max(o.i1, o.i2), di))
+      let dp = Number(scales.y.getValueForPixel(pos.y)) - Number(scales.y.getValueForPixel(drag.startY))
+      dp = Math.max(scales.y.min - Math.min(o.p1, o.p2), Math.min(scales.y.max - Math.max(o.p1, o.p2), dp))
+      line.i1 = o.i1 + di
+      line.i2 = o.i2 + di
+      line.p1 = o.p1 + dp
+      line.p2 = o.p2 + dp
+    } else {
+      const a = anchorAt(pos.x, pos.y)
+      if (!a) return
+      if (drag.part === 'p1') {
+        line.i1 = a.i
+        line.p1 = a.p
+      } else {
+        line.i2 = a.i
+        line.p2 = a.p
+      }
+    }
+    return
+  }
+  if (pending.value) {
+    hover.value = anchorAt(pos.x, pos.y) ?? hover.value
+    return
+  }
+  overLine.value = !!hitTest(pos.x, pos.y)
+}
+
+function onPointerUp(e: PointerEvent) {
+  if (!drag) return
+  drag = null
+  dragging.value = false
+  try {
+    ;(e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId)
+  } catch {
+    // already released
+  }
+  setTimeout(() => (suppressClick = false), 0)
+}
+
 function onClick(e: MouseEvent) {
+  if (suppressClick) {
+    suppressClick = false
+    return
+  }
   if (!drawMode.value) return
-  const a = anchorFromEvent(e)
+  const pos = local(e)
+  const a = pos ? anchorAt(pos.x, pos.y) : null
   if (!a) return
   if (!pending.value) {
     pending.value = a
@@ -177,73 +391,102 @@ function onClick(e: MouseEvent) {
   }
   const first = pending.value
   if (first.i === a.i && Math.abs(first.p - a.p) < 1e-9) return
-  const arr = (store[key.value] ??= [])
-  arr.push({ i1: first.i, p1: first.p, i2: a.i, p2: a.p })
+  const line: TrendLine = {
+    id: newId(),
+    i1: first.i,
+    p1: first.p,
+    i2: a.i,
+    p2: a.p,
+    name: '',
+    extend: false,
+  }
+  ;(store[key.value] ??= []).push(line)
   cancelPending()
+  selectedId.value = line.id // so it can be named right away
 }
 
-function onMove(e: PointerEvent) {
-  if (!drawMode.value || !pending.value) return
-  hover.value = anchorFromEvent(e) ?? hover.value
-}
+// ---- drawing -------------------------------------------------------------
 
 const trendPlugin = {
   id: 'trendlines',
   afterDatasetsDraw(chart: ChartJS) {
-    const { ctx, chartArea, scales } = chart
-    const xs = scales.x
-    const ys = scales.y
-    const n = props.points.length
+    const { ctx, chartArea } = chart
+    const bg = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() || '#ffffff'
 
-    const segment = (a: Anchor, b: Anchor, preview: boolean) => {
-      if (a.i >= n || b.i >= n) return // stale line from older, longer data
-      let x1 = xs.getPixelForValue(a.i)
-      let y1 = ys.getPixelForValue(a.p)
-      let x2 = xs.getPixelForValue(b.i)
-      let y2 = ys.getPixelForValue(b.p)
-      const ex1 = x1
-      const ey1 = y1
-      const ex2 = x2
-      const ey2 = y2
-      if (extend.value && !preview && x1 !== x2) {
-        const m = (y2 - y1) / (x2 - x1)
-        const yAt = (x: number) => y1 + m * (x - x1)
-        const yl = yAt(chartArea.left)
-        const yr = yAt(chartArea.right)
-        x1 = chartArea.left
-        y1 = yl
-        x2 = chartArea.right
-        y2 = yr
-      }
+    const handle = (x: number, y: number, filled: boolean) => {
       ctx.beginPath()
-      ctx.moveTo(x1, y1)
-      ctx.lineTo(x2, y2)
-      ctx.setLineDash(preview ? [6, 4] : [])
+      ctx.arc(x, y, filled ? 5 : 4, 0, Math.PI * 2)
+      ctx.fillStyle = filled ? LINE_COLOR : '#ffffff'
+      ctx.fill()
       ctx.lineWidth = 2
-      ctx.strokeStyle = LINE_COLOR
+      ctx.strokeStyle = filled ? '#ffffff' : LINE_COLOR
       ctx.stroke()
-      ctx.setLineDash([])
-      // end handles at the points the user actually clicked
-      for (const [hx, hy] of [
-        [ex1, ey1],
-        [ex2, ey2],
-      ]) {
+      if (filled) {
         ctx.beginPath()
-        ctx.arc(hx, hy, 4, 0, Math.PI * 2)
-        ctx.fillStyle = '#ffffff'
-        ctx.fill()
-        ctx.lineWidth = 2
+        ctx.arc(x, y, 6, 0, Math.PI * 2)
         ctx.strokeStyle = LINE_COLOR
+        ctx.lineWidth = 1.5
         ctx.stroke()
       }
     }
 
+    const labels: { text: string; x: number; y: number }[] = []
+
     ctx.save()
     ctx.beginPath()
-    ctx.rect(chartArea.left - 6, chartArea.top - 6, chartArea.width + 12, chartArea.height + 12)
+    ctx.rect(chartArea.left - 8, chartArea.top - 8, chartArea.width + 16, chartArea.height + 16)
     ctx.clip()
-    for (const l of lines.value) segment({ i: l.i1, p: l.p1 }, { i: l.i2, p: l.p2 }, false)
-    if (pending.value && hover.value) segment(pending.value, hover.value, true)
+
+    for (const l of lines.value) {
+      const g = geo(chart, l)
+      if (!g) continue
+      const sel = l.id === selectedId.value
+      ctx.beginPath()
+      ctx.moveTo(g.ax1, g.ay1)
+      ctx.lineTo(g.ax2, g.ay2)
+      ctx.setLineDash([])
+      ctx.lineWidth = sel ? 3 : 2
+      ctx.strokeStyle = LINE_COLOR
+      ctx.stroke()
+      handle(g.x1, g.y1, sel)
+      handle(g.x2, g.y2, sel)
+      if (l.name) labels.push({ text: l.name, x: (g.x1 + g.x2) / 2, y: (g.y1 + g.y2) / 2 })
+    }
+
+    if (pending.value && hover.value) {
+      const xs = chart.scales.x
+      const ys = chart.scales.y
+      const a = pending.value
+      const b = hover.value
+      ctx.beginPath()
+      ctx.moveTo(xs.getPixelForValue(a.i), ys.getPixelForValue(a.p))
+      ctx.lineTo(xs.getPixelForValue(b.i), ys.getPixelForValue(b.p))
+      ctx.setLineDash([6, 4])
+      ctx.lineWidth = 2
+      ctx.strokeStyle = LINE_COLOR
+      ctx.stroke()
+      ctx.setLineDash([])
+      handle(xs.getPixelForValue(a.i), ys.getPixelForValue(a.p), false)
+      handle(xs.getPixelForValue(b.i), ys.getPixelForValue(b.p), false)
+    }
+    ctx.restore()
+
+    // names sit just above the middle of their line, kept inside the plot area
+    ctx.save()
+    ctx.font = '600 12px system-ui, -apple-system, sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'bottom'
+    ctx.lineJoin = 'round'
+    for (const lb of labels) {
+      const w = ctx.measureText(lb.text).width
+      const x = Math.max(chartArea.left + w / 2 + 2, Math.min(chartArea.right - w / 2 - 2, lb.x))
+      const y = Math.max(chartArea.top + 14, Math.min(chartArea.bottom - 2, lb.y - 8))
+      ctx.lineWidth = 4
+      ctx.strokeStyle = bg
+      ctx.strokeText(lb.text, x, y)
+      ctx.fillStyle = LINE_COLOR
+      ctx.fillText(lb.text, x, y)
+    }
     ctx.restore()
   },
 }
@@ -254,7 +497,7 @@ const plugins = [trendPlugin]
 // animation-free refresh; calling chart.draw() directly can run against stale
 // dataset metadata right after the data changes and throw in the fill plugin.
 watch(
-  [lines, pending, hover, extend],
+  [lines, pending, hover, selectedId],
   () => nextTick(() => chartRef.value?.chart?.update('none')),
   { deep: true },
 )
@@ -267,7 +510,7 @@ const options = computed(() => ({
   plugins: {
     legend: { display: false },
     tooltip: {
-      enabled: !drawMode.value,
+      enabled: !drawMode.value && !dragging.value && !overLine.value,
       callbacks: {
         label: (ctx: { parsed: { y: number | null } }) => '$' + (ctx.parsed.y ?? 0).toFixed(2),
       },
@@ -280,10 +523,10 @@ const options = computed(() => ({
 }))
 
 const hint = computed(() => {
-  if (!drawMode.value) return ''
-  return pending.value
-    ? 'Click a second point to finish the line (Esc to cancel).'
-    : 'Click a first point on the chart to start a line.'
+  if (pending.value) return 'Click a second point to finish the line (Esc to cancel).'
+  if (drawMode.value) return 'Click a first point on the chart to start a line.'
+  if (!lines.value.length) return ''
+  return 'Click a line to select it. Drag it, or its end points, to move.'
 })
 </script>
 
@@ -297,20 +540,46 @@ const hint = computed(() => {
       <button type="button" class="tool" :disabled="!lines.length && !pending" @click="clearAll">
         Clear
       </button>
-      <label class="extend">
-        <input v-model="extend" type="checkbox" />
-        Extend lines
-      </label>
       <span class="hint" aria-live="polite">{{ hint }}</span>
     </div>
+
     <div
-      ref="wrap"
       class="chart-wrap"
-      :class="{ drawing: drawMode }"
+      :class="{
+        drawing: drawMode,
+        movable: overLine && !dragging,
+        dragging: dragging,
+        locked: drawMode || !!selected,
+      }"
+      @pointerdown="onPointerDown"
+      @pointermove="onPointerMove"
+      @pointerup="onPointerUp"
+      @pointercancel="onPointerUp"
+      @pointerleave="overLine = false"
       @click="onClick"
-      @pointermove="onMove"
     >
       <Line ref="chartRef" :data="data" :options="options" :plugins="plugins" />
+    </div>
+
+    <!-- Below the chart on purpose: appearing above it would shift the chart
+         down mid-drag, because a line is selected on pointer down. -->
+    <div v-if="selected" class="editor" role="group" aria-label="Selected trend line">
+      <label class="field">
+        Name
+        <input
+          v-model="selected.name"
+          type="text"
+          maxlength="40"
+          placeholder="e.g. Support"
+          @keydown.enter="($event.target as HTMLInputElement).blur()"
+        />
+      </label>
+      <label class="extend">
+        <input v-model="selected.extend" type="checkbox" />
+        Extend to edges
+      </label>
+      <button type="button" class="tool danger" @click="deleteSelected">Delete</button>
+      <button type="button" class="tool" @click="selectedId = null">Done</button>
     </div>
   </div>
 </template>
@@ -344,16 +613,45 @@ const hint = computed(() => {
   border-color: var(--accent);
   color: #fff;
 }
+.tool.danger {
+  color: var(--down);
+}
+.hint {
+  font-size: 13px;
+  color: var(--muted);
+}
+.editor {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 12px;
+  margin-top: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 6%, transparent);
+}
+.field {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.field input {
+  padding: 6px 8px;
+  width: 190px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 14px;
+}
 .extend {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   font-size: 14px;
-  color: var(--muted);
-  margin-left: 4px;
-}
-.hint {
-  font-size: 13px;
   color: var(--muted);
 }
 .chart-wrap {
@@ -362,6 +660,15 @@ const hint = computed(() => {
 }
 .chart-wrap.drawing {
   cursor: crosshair;
+}
+.chart-wrap.movable {
+  cursor: move;
+}
+.chart-wrap.dragging {
+  cursor: grabbing;
+}
+/* only block page scrolling on touch while a line is being drawn or edited */
+.chart-wrap.locked {
   touch-action: none;
 }
 </style>
