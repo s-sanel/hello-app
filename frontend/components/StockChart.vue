@@ -119,6 +119,58 @@ const key = computed(() => `${props.symbol}:${props.range}`)
 const lines = computed(() => store[key.value] ?? [])
 const selected = computed(() => lines.value.find((l) => l.id === selectedId.value) ?? null)
 
+// ---- crossings -----------------------------------------------------------
+
+interface Crossing {
+  n: number // 1-based badge number, shared by the chart marker and the list
+  lineId: string
+  lineName: string
+  dir: 'up' | 'down'
+  x: number // fractional point index where price meets the line
+  price: number
+  time: number // first bar on the far side of the line
+}
+
+// Where the price series passes through each trend line. A line only counts
+// between its two end points, unless it is extended to the edges. A price that
+// merely touches a line and turns back is not a crossing.
+const crossings = computed<Crossing[]>(() => {
+  const pts = props.points
+  const found: Omit<Crossing, 'n'>[] = []
+  lines.value.forEach((l, li) => {
+    if (l.i1 === l.i2 || Math.max(l.i1, l.i2) >= pts.length) return
+    const slope = (l.p2 - l.p1) / (l.i2 - l.i1)
+    const at = (k: number) => l.p1 + slope * (k - l.i1)
+    const lo = l.extend ? 0 : Math.min(l.i1, l.i2)
+    const hi = l.extend ? pts.length - 1 : Math.max(l.i1, l.i2)
+    let prevK = -1
+    let prevD = 0
+    for (let k = lo; k <= hi; k++) {
+      const d = pts[k].price - at(k)
+      if (Math.abs(d) < 1e-9) continue // exactly on the line: decide on the next bar
+      if (prevK >= 0 && Math.sign(d) !== Math.sign(prevD)) {
+        // Bars skipped above sit exactly on the line: the price passes through
+        // the first of them, so the crossing is that bar, not an interpolation
+        // across the gap (which would put the marker off the price curve).
+        const onLine = k - prevK > 1
+        const x = onLine ? prevK + 1 : prevK + (prevD / (prevD - d)) * (k - prevK)
+        found.push({
+          lineId: l.id,
+          lineName: l.name.trim() || `Line ${li + 1}`,
+          dir: d > 0 ? 'up' : 'down',
+          x,
+          price: at(x),
+          time: pts[onLine ? prevK + 1 : k].t,
+        })
+      }
+      prevK = k
+      prevD = d
+    }
+  })
+  found.sort((a, b) => a.x - b.x)
+  return found.map((c, i) => ({ ...c, n: i + 1 }))
+})
+
 function newId(): string {
   return globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2) + Date.now().toString(36)
 }
@@ -469,6 +521,24 @@ const trendPlugin = {
       handle(xs.getPixelForValue(a.i), ys.getPixelForValue(a.p), false)
       handle(xs.getPixelForValue(b.i), ys.getPixelForValue(b.p), false)
     }
+
+    // numbered markers where the price crosses a line (matches the side list)
+    ctx.font = '700 11px system-ui, -apple-system, sans-serif'
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    for (const c of crossings.value) {
+      const cx = chart.scales.x.getPixelForValue(c.x)
+      const cy = chart.scales.y.getPixelForValue(c.price)
+      ctx.beginPath()
+      ctx.arc(cx, cy, 9, 0, Math.PI * 2)
+      ctx.fillStyle = c.dir === 'up' ? '#16a34a' : '#dc2626'
+      ctx.fill()
+      ctx.lineWidth = 2
+      ctx.strokeStyle = '#ffffff'
+      ctx.stroke()
+      ctx.fillStyle = '#ffffff'
+      ctx.fillText(String(c.n), cx, cy + 0.5)
+    }
     ctx.restore()
 
     // names sit just above the middle of their line, kept inside the plot area
@@ -543,6 +613,8 @@ const hint = computed(() => {
       <span class="hint" aria-live="polite">{{ hint }}</span>
     </div>
 
+    <div class="layout">
+    <div class="main">
     <div
       class="chart-wrap"
       :class="{
@@ -580,6 +652,32 @@ const hint = computed(() => {
       </label>
       <button type="button" class="tool danger" @click="deleteSelected">Delete</button>
       <button type="button" class="tool" @click="selectedId = null">Done</button>
+    </div>
+    </div>
+
+    <aside class="alerts" aria-label="Trend line crossings">
+      <h3>
+        Crossings
+        <span v-if="crossings.length" class="count">{{ crossings.length }}</span>
+      </h3>
+      <ol v-if="crossings.length" class="alert-list" aria-live="polite">
+        <li v-for="c in crossings" :key="c.n + c.lineId">
+          <button type="button" class="alert" :class="c.dir" @click="selectedId = c.lineId">
+            <span class="badge" :class="c.dir">{{ c.n }}</span>
+            <span class="body">
+              <span class="what">
+                {{ symbol }} crossed {{ c.dir === 'up' ? '▲ above' : '▼ below' }}
+                <strong>{{ c.lineName }}</strong>
+              </span>
+              <span class="when">{{ label(c.time) }} · ${{ c.price.toFixed(2) }}</span>
+            </span>
+          </button>
+        </li>
+      </ol>
+      <p v-else class="empty">
+        {{ lines.length ? 'The price has not crossed any trend line.' : 'Draw a trend line across the price to see where it crosses.' }}
+      </p>
+    </aside>
     </div>
   </div>
 </template>
@@ -653,6 +751,114 @@ const hint = computed(() => {
   gap: 6px;
   font-size: 14px;
   color: var(--muted);
+}
+.layout {
+  display: flex;
+  align-items: flex-start;
+  gap: 16px;
+}
+.main {
+  flex: 1;
+  min-width: 0; /* lets the responsive chart shrink next to the side panel */
+}
+.alerts {
+  width: 240px;
+  flex: none;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  max-height: 440px;
+  overflow-y: auto;
+}
+.alerts h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 14px;
+}
+.count {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  color: var(--accent);
+}
+.alert-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 8px;
+  text-align: left;
+  border: 1px solid var(--border);
+  border-left-width: 3px;
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  cursor: pointer;
+}
+.alert.up {
+  border-left-color: var(--up);
+}
+.alert.down {
+  border-left-color: var(--down);
+}
+.alert:hover {
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+.badge {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  color: #fff;
+}
+.badge.up {
+  background: #16a34a;
+}
+.badge.down {
+  background: #dc2626;
+}
+.body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+  min-width: 0;
+}
+.when {
+  color: var(--muted);
+  font-size: 12px;
+}
+.empty {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+@media (max-width: 760px) {
+  .layout {
+    flex-direction: column;
+    align-items: stretch; /* flex-start would size the chart column to its old canvas width */
+  }
+  .alerts {
+    width: 100%;
+    max-height: none;
+  }
 }
 .chart-wrap {
   position: relative;
