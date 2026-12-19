@@ -9,16 +9,55 @@ import {
   Tooltip,
   Filler,
 } from 'chart.js'
-import type { Point, Range } from '~/composables/useStocks'
+import type { Candle, CandleInterval, Point, Range } from '~/composables/useStocks'
 
 ChartJS.register(LineElement, PointElement, LinearScale, CategoryScale, Tooltip, Filler)
 
-const props = defineProps<{ points: Point[]; range: Range; symbol: string }>()
+const props = defineProps<{
+  points: Point[] // line mode: the price series; candle mode: each candle's close
+  range: Range
+  symbol: string
+  mode: 'line' | 'candle'
+  candles: Candle[]
+  interval: CandleInterval
+}>()
 
 // ---- chart data ----------------------------------------------------------
 
+const money = (v: number) => '$' + v.toFixed(2)
+
+function candleTitle(i: number): string {
+  const c = props.candles[i]
+  if (!c) return ''
+  const d = new Date(c.t)
+  if (props.interval === 'month') return d.toLocaleDateString('en-US', { month: 'long', year: 'numeric' })
+  const full = d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })
+  return props.interval === 'week' ? `Week of ${full}` : `${d.toLocaleDateString('en-US', { weekday: 'short' })}, ${full}`
+}
+
+function candleLines(i: number): string[] {
+  const c = props.candles[i]
+  if (!c) return []
+  const ch = ((c.close - c.open) / c.open) * 100
+  return [
+    `Open ${money(c.open)}`,
+    `High ${money(c.high)}`,
+    `Low ${money(c.low)}`,
+    `Close ${money(c.close)}`,
+    `Change ${ch >= 0 ? '+' : ''}${ch.toFixed(2)}%`,
+  ]
+}
+
 function label(t: number): string {
   const d = new Date(t)
+  if (props.mode === 'candle') {
+    if (props.interval === 'month') return d.toLocaleDateString('en-US', { month: 'short', year: 'numeric' })
+    return d.toLocaleDateString('en-US', {
+      month: 'short',
+      day: 'numeric',
+      ...(props.interval === 'week' ? { year: '2-digit' } : {}),
+    })
+  }
   if (props.range === 'day') {
     return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
   }
@@ -49,13 +88,27 @@ const data = computed(() => {
       {
         label: props.symbol,
         data: props.points.map((p) => p.price),
-        borderColor: color,
-        backgroundColor: color + '22',
-        borderWidth: 2,
-        fill: true,
-        pointRadius: 0,
-        pointHoverRadius: 4,
-        tension: 0.15,
+        ...(props.mode === 'candle'
+          ? // An invisible close series keeps the axis, hover and tooltip working;
+            // the candles themselves are drawn by candlePlugin.
+            {
+              borderColor: 'transparent',
+              backgroundColor: 'transparent',
+              borderWidth: 0,
+              fill: false,
+              pointRadius: 0,
+              pointHoverRadius: 0,
+              tension: 0,
+            }
+          : {
+              borderColor: color,
+              backgroundColor: color + '22',
+              borderWidth: 2,
+              fill: true,
+              pointRadius: 0,
+              pointHoverRadius: 4,
+              tension: 0.15,
+            }),
       },
     ],
   }
@@ -115,7 +168,11 @@ const chartRef = ref<{ chart?: ChartJS } | null>(null)
 let drag: Drag | null = null
 let suppressClick = false
 
-const key = computed(() => `${props.symbol}:${props.range}`)
+// Lines are kept per stock and per view: a line drawn on weekly candles is not
+// shown on daily ones, because its points are positions on that view's axis.
+const key = computed(
+  () => `${props.symbol}:${props.mode === 'candle' ? 'candle-' + props.interval : props.range}`,
+)
 const lines = computed(() => store[key.value] ?? [])
 const selected = computed(() => lines.value.find((l) => l.id === selectedId.value) ?? null)
 
@@ -561,7 +618,45 @@ const trendPlugin = {
   },
 }
 
-const plugins = [trendPlugin]
+const UP = '#16a34a'
+const DOWN = '#dc2626'
+
+// Draws one candle per bar: a thin wick from low to high and a body from open
+// to close (green when the close is at or above the open, red otherwise).
+const candlePlugin = {
+  id: 'candles',
+  afterDatasetsDraw(chart: ChartJS) {
+    if (props.mode !== 'candle' || !props.candles.length) return
+    const { ctx, chartArea, scales } = chart
+    const xs = scales.x
+    const ys = scales.y
+    const n = props.candles.length
+    const step = n > 1 ? Math.abs(xs.getPixelForValue(1) - xs.getPixelForValue(0)) : chartArea.width
+    const w = Math.max(2, Math.min(step * 0.7, 22))
+    ctx.save()
+    ctx.beginPath()
+    ctx.rect(chartArea.left, chartArea.top, chartArea.width, chartArea.height)
+    ctx.clip()
+    props.candles.forEach((c, i) => {
+      const x = Math.round(xs.getPixelForValue(i)) + 0.5
+      const color = c.close >= c.open ? UP : DOWN
+      ctx.strokeStyle = color
+      ctx.fillStyle = color
+      ctx.lineWidth = 1.25
+      ctx.beginPath()
+      ctx.moveTo(x, ys.getPixelForValue(c.high))
+      ctx.lineTo(x, ys.getPixelForValue(c.low))
+      ctx.stroke()
+      const top = ys.getPixelForValue(Math.max(c.open, c.close))
+      const bottom = ys.getPixelForValue(Math.min(c.open, c.close))
+      ctx.fillRect(x - w / 2, top, w, Math.max(1.5, bottom - top))
+    })
+    ctx.restore()
+  },
+}
+
+// candles first, so trend lines and crossing markers sit on top of them
+const plugins = [candlePlugin, trendPlugin]
 
 // Redraw the overlay when drawing state changes. update('none') is a full,
 // animation-free refresh; calling chart.draw() directly can run against stale
@@ -581,14 +676,36 @@ const options = computed(() => ({
     legend: { display: false },
     tooltip: {
       enabled: !drawMode.value && !dragging.value && !overLine.value,
-      callbacks: {
-        label: (ctx: { parsed: { y: number | null } }) => '$' + (ctx.parsed.y ?? 0).toFixed(2),
-      },
+      displayColors: props.mode !== 'candle',
+      callbacks:
+        props.mode === 'candle'
+          ? {
+              title: (items: { dataIndex: number }[]) => candleTitle(items[0]?.dataIndex ?? 0),
+              label: (ctx: { dataIndex: number }) => candleLines(ctx.dataIndex),
+            }
+          : {
+              label: (ctx: { parsed: { y: number | null } }) => '$' + (ctx.parsed.y ?? 0).toFixed(2),
+            },
     },
   },
   scales: {
-    x: { ticks: { maxTicksLimit: 8, maxRotation: 0 }, grid: { display: false } },
-    y: { ticks: { callback: (v: string | number) => '$' + Number(v).toFixed(0) } },
+    // offset keeps the first and last candle fully inside the plot area
+    x: {
+      offset: props.mode === 'candle',
+      ticks: { maxTicksLimit: 8, maxRotation: 0 },
+      grid: { display: false },
+    },
+    y: {
+      // make room for the wicks, which reach beyond the closing prices
+      ...(props.mode === 'candle' && props.candles.length
+        ? {
+            suggestedMin: Math.min(...props.candles.map((c) => c.low)),
+            suggestedMax: Math.max(...props.candles.map((c) => c.high)),
+            grace: '4%',
+          }
+        : {}),
+      ticks: { callback: (v: string | number) => '$' + Number(v).toFixed(0) },
+    },
   },
 }))
 
@@ -677,6 +794,7 @@ const hint = computed(() => {
       <p v-else class="empty">
         {{ lines.length ? 'The price has not crossed any trend line.' : 'Draw a trend line across the price to see where it crosses.' }}
       </p>
+      <p v-if="mode === 'candle'" class="note">Crossings use each candle's closing price.</p>
     </aside>
     </div>
   </div>
@@ -848,6 +966,11 @@ const hint = computed(() => {
 .empty {
   margin: 0;
   font-size: 13px;
+  color: var(--muted);
+}
+.note {
+  margin: 8px 0 0;
+  font-size: 12px;
   color: var(--muted);
 }
 @media (max-width: 760px) {

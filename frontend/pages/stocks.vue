@@ -1,10 +1,18 @@
 <script setup lang="ts">
-import type { Range } from '~/composables/useStocks'
+import type { CandleInterval, Range } from '~/composables/useStocks'
 
-const { stocks, getSeries } = useStocks()
+const { stocks, getSeries, getCandles } = useStocks()
 
 const selected = ref('')
 const range = ref<Range>('month')
+const mode = ref<'line' | 'candle'>('line')
+const interval = ref<CandleInterval>('day')
+
+const intervals: { value: CandleInterval; label: string }[] = [
+  { value: 'day', label: 'Day' },
+  { value: 'week', label: 'Week' },
+  { value: 'month', label: 'Month' },
+]
 
 const ranges: { value: Range; label: string }[] = [
   { value: 'day', label: 'Day' },
@@ -14,7 +22,15 @@ const ranges: { value: Range; label: string }[] = [
 ]
 
 const current = computed(() => stocks.find((s) => s.symbol === selected.value))
-const points = computed(() => (selected.value ? getSeries(selected.value, range.value) : []))
+const candles = computed(() =>
+  selected.value && mode.value === 'candle' ? getCandles(selected.value, interval.value) : [],
+)
+// In candle mode the line/crossing logic works on each candle's close.
+const points = computed(() => {
+  if (!selected.value) return []
+  if (mode.value === 'candle') return candles.value.map((c) => ({ t: c.t, price: c.close }))
+  return getSeries(selected.value, range.value)
+})
 
 const fmt = (n: number) => n.toFixed(2)
 const sign = (n: number) => (n > 0 ? '+' : '')
@@ -66,16 +82,39 @@ const dir = (n: number) => (n >= 0 ? 'up' : 'down')
           </option>
         </select>
 
-        <div v-if="selected" class="ranges" role="group" aria-label="Time range">
-          <button
-            v-for="r in ranges"
-            :key="r.value"
-            type="button"
-            :class="{ on: range === r.value }"
-            @click="range = r.value"
-          >
-            {{ r.label }}
-          </button>
+        <div v-if="selected" class="right">
+          <div class="ranges" role="group" aria-label="Chart type">
+            <button type="button" :class="{ on: mode === 'line' }" @click="mode = 'line'">Line</button>
+            <button type="button" :class="{ on: mode === 'candle' }" @click="mode = 'candle'">
+              Candles
+            </button>
+          </div>
+
+          <div v-if="mode === 'line'" class="ranges" role="group" aria-label="Time range">
+            <button
+              v-for="r in ranges"
+              :key="r.value"
+              type="button"
+              :class="{ on: range === r.value }"
+              @click="range = r.value"
+            >
+              {{ r.label }}
+            </button>
+          </div>
+          <div v-else class="size">
+            <span class="cap">Each candle =</span>
+            <div class="ranges" role="group" aria-label="Candle size">
+              <button
+                v-for="i in intervals"
+                :key="i.value"
+                type="button"
+                :class="{ on: interval === i.value }"
+                @click="interval = i.value"
+              >
+                {{ i.label }}
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -88,7 +127,14 @@ const dir = (n: number) => (n >= 0 ? 'up' : 'down')
           </span>
         </h2>
         <ClientOnly>
-          <StockChart :points="points" :range="range" :symbol="current.symbol" />
+          <StockChart
+            :points="points"
+            :range="range"
+            :symbol="current.symbol"
+            :mode="mode"
+            :candles="candles"
+            :interval="interval"
+          />
           <template #fallback><div class="placeholder">Loading chart…</div></template>
         </ClientOnly>
       </template>
@@ -162,9 +208,25 @@ select {
   font-size: 15px;
   min-width: 220px;
 }
+.right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-left: auto;
+}
+.size {
+  display: flex;
+  align-items: center;
+  gap: 8px; /* the caption stays with its buttons when the row wraps */
+}
+.cap {
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+}
 .ranges {
   display: flex;
-  margin-left: auto;
   border: 1px solid var(--border);
   border-radius: 6px;
   overflow: hidden;

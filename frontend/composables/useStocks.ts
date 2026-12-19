@@ -27,7 +27,8 @@ const BASE: { symbol: string; name: string; price: number; vol: number }[] = [
   { symbol: 'NVDA', name: 'NVIDIA Corp.', price: 138.25, vol: 190_000_000 },
 ]
 
-const DAILY_COUNT = 252 // ~1 trading year
+const DAILY_COUNT = 252 // ~1 trading year (the Year view)
+const HISTORY_DAYS = 1300 // ~5 years of daily bars, enough for 60 monthly candles
 const INTRADAY_STEPS = 78 // 5-minute bars, 9:30-16:00
 const HOURLY_STEPS = 7 // per day for the week view
 
@@ -94,8 +95,10 @@ function daily(symbol: string): Daily {
   const base = BASE.find((b) => b.symbol === symbol)!
   const rand = mulberry32(hash(symbol))
   const closes: number[] = [base.price]
-  // Walk backwards in time from today's price.
-  for (let i = 1; i < DAILY_COUNT; i++) {
+  // Walk backwards in time from today's price. The first DAILY_COUNT steps are
+  // the same as before the longer history was added, so existing views are
+  // unchanged.
+  for (let i = 1; i < HISTORY_DAYS; i++) {
     const prev = closes[i - 1]
     closes.push(Math.max(1, prev * Math.exp(-gauss(rand) * 0.016 - 0.0004)))
   }
@@ -160,6 +163,90 @@ export function getSeries(symbol: string, range: Range): Point[] {
   return s
 }
 
+// ---- candlesticks ----------------------------------------------------------
+
+export type CandleInterval = 'day' | 'week' | 'month'
+
+export interface Candle {
+  t: number // first trading day of the period (epoch ms)
+  open: number
+  high: number
+  low: number
+  close: number
+}
+
+// How many candles each interval shows: ~3 months, 1 year, 5 years.
+const CANDLE_COUNT: Record<CandleInterval, number> = { day: 60, week: 52, month: 60 }
+
+const r2 = (n: number) => Math.round(n * 100) / 100
+
+const dailyCandleCache = new Map<string, Candle[]>()
+
+// One OHLC bar per trading day. The close is the same close the line charts
+// use, so every view agrees on the price.
+function dailyCandles(symbol: string): Candle[] {
+  const cached = dailyCandleCache.get(symbol)
+  if (cached) return cached
+  const { closes } = daily(symbol)
+  const days = lastTradingDays(closes.length)
+  const rand = mulberry32(hash(symbol + ':ohlc'))
+  const out = closes.map((close, i) => {
+    const prev = i > 0 ? closes[i - 1] : close
+    const open = r2(prev * (1 + gauss(rand) * 0.004))
+    const high = r2(Math.max(open, close) * (1 + Math.abs(gauss(rand)) * 0.005))
+    const low = r2(Math.min(open, close) * (1 - Math.abs(gauss(rand)) * 0.005))
+    const d = new Date(days[i])
+    d.setHours(12, 0, 0, 0)
+    return { t: d.getTime(), open, high, low, close }
+  })
+  dailyCandleCache.set(symbol, out)
+  return out
+}
+
+function periodKey(t: number, interval: CandleInterval): number {
+  const d = new Date(t)
+  if (interval === 'month') return d.getFullYear() * 12 + d.getMonth()
+  // week: the Monday it falls in
+  const m = new Date(d)
+  m.setHours(0, 0, 0, 0)
+  m.setDate(m.getDate() - ((m.getDay() + 6) % 7))
+  return m.getTime()
+}
+
+const candleCache = new Map<string, Candle[]>()
+
+// Each candle covers one day, one calendar week (Mon-Fri) or one calendar
+// month: open of its first day, close of its last day, highest high, lowest low.
+// The last week/month candle is the period so far.
+export function getCandles(symbol: string, interval: CandleInterval): Candle[] {
+  const key = symbol + ':' + interval
+  const hit = candleCache.get(key)
+  if (hit) return hit
+  const days = dailyCandles(symbol)
+  let out: Candle[]
+  if (interval === 'day') {
+    out = days
+  } else {
+    out = []
+    let current = NaN
+    for (const d of days) {
+      const k = periodKey(d.t, interval)
+      const last = out[out.length - 1]
+      if (last && k === current) {
+        last.high = Math.max(last.high, d.high)
+        last.low = Math.min(last.low, d.low)
+        last.close = d.close
+      } else {
+        out.push({ ...d })
+        current = k
+      }
+    }
+  }
+  const result = out.slice(-CANDLE_COUNT[interval])
+  candleCache.set(key, result)
+  return result
+}
+
 export function getStocks(): Stock[] {
   return BASE.map((b) => {
     const { closes } = daily(b.symbol)
@@ -180,5 +267,5 @@ export function getStocks(): Stock[] {
 }
 
 export function useStocks() {
-  return { stocks: getStocks(), getSeries }
+  return { stocks: getStocks(), getSeries, getCandles }
 }
